@@ -5009,7 +5009,7 @@ Model_components : `list`
 #
 
 
-from numpy import asfarray
+from numpy import asarray
 
 def wrap_function(function, args):
     ncalls = [0]
@@ -5046,7 +5046,7 @@ def _mod_simplex(func, x0, args=(), callback=None, relstep=1.e-1,
     retall = return_all
 
     fcalls, func = wrap_function(func, args)
-    x0 = asfarray(x0).flatten()
+    x0 = asarray(x0, dtype=float).flatten()
     N = len(x0)
     rank = len(x0.shape)
     if not -1 < rank < 2:
