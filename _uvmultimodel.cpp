@@ -1487,40 +1487,40 @@ static PyObject *setData(PyObject *self, PyObject *args)
     /* Interprete the input objects as numpy arrays. */
 
 
-    vis.ants[0][IF] = (int *)PyArray_DATA(ant1l);
-    vis.ants[1][IF] = (int *)PyArray_DATA(ant2l);
+    vis.ants[0][IF] = (int *)PyArray_DATA((PyArrayObject*)ant1l);
+    vis.ants[1][IF] = (int *)PyArray_DATA((PyArrayObject*)ant2l);
 
 
-    vis.dtArray[IF] = (double *)PyArray_DATA(tArr);
-    vis.dtIndex[IF] = (int *)PyArray_DATA(tIdx);
+    vis.dtArray[IF] = (double *)PyArray_DATA((PyArrayObject*)tArr);
+    vis.dtIndex[IF] = (int *)PyArray_DATA((PyArrayObject*)tIdx);
 
-    vis.uv[0][IF] = (double *)PyArray_DATA(pu);
-    vis.uv[1][IF] = (double *)PyArray_DATA(pv);
-    vis.uv[2][IF] = (double *)PyArray_DATA(pw);
+    vis.uv[0][IF] = (double *)PyArray_DATA((PyArrayObject*)pu);
+    vis.uv[1][IF] = (double *)PyArray_DATA((PyArrayObject*)pv);
+    vis.uv[2][IF] = (double *)PyArray_DATA((PyArrayObject*)pw);
 
-    vis.wgt[0][IF] = (double *)PyArray_DATA(pwgt);
-    vis.ObsVis[IF] = (cplx64 *)PyArray_DATA(preal);
+    vis.wgt[0][IF] = (double *)PyArray_DATA((PyArrayObject*)pwgt);
+    vis.ObsVis[IF] = (cplx64 *)PyArray_DATA((PyArrayObject*)preal);
 
-    mod.ModVis[IF] = (cplx64 *)PyArray_DATA(poreal);
+    mod.ModVis[IF] = (cplx64 *)PyArray_DATA((PyArrayObject*)poreal);
 
-    vis.freqs[IF] = (double *)PyArray_DATA(pfreqs);
+    vis.freqs[IF] = (double *)PyArray_DATA((PyArrayObject*)pfreqs);
 
-    vis.fittable[IF] = (int *)PyArray_DATA(pfittable);
-    vis.wgt[1][IF] = (double *)PyArray_DATA(pwgtcorr);
+    vis.fittable[IF] = (int *)PyArray_DATA((PyArrayObject*)pfittable);
+    vis.wgt[1][IF] = (double *)PyArray_DATA((PyArrayObject*)pwgtcorr);
 
-    vis.isGain[IF] = (int *)PyArray_DATA(iG);
+    vis.isGain[IF] = (int *)PyArray_DATA((PyArrayObject*)iG);
 
 
-    vis.dt[IF] = (double *)PyArray_DATA(dtime);
+    vis.dt[IF] = (double *)PyArray_DATA((PyArrayObject*)dtime);
 
-    vis.RAshift[IF] = (double *)PyArray_DATA(RAoffset);
+    vis.RAshift[IF] = (double *)PyArray_DATA((PyArrayObject*)RAoffset);
 
-    vis.Decshift[IF] = (double *)PyArray_DATA(Decoffset);
+    vis.Decshift[IF] = (double *)PyArray_DATA((PyArrayObject*)Decoffset);
 
-    vis.Stretch[IF] = (double *)PyArray_DATA(Stretchoff);
+    vis.Stretch[IF] = (double *)PyArray_DATA((PyArrayObject*)Stretchoff);
 
-    vis.nt[IF] = PyArray_DIM(preal,0);
-    vis.nnu[IF] = PyArray_DIM(preal,1);
+    vis.nt[IF] = PyArray_DIM((PyArrayObject*)preal,0);
+    vis.nnu[IF] = PyArray_DIM((PyArrayObject*)preal,1);
 
     Nbas = Nants*(Nants-1)/2;
 
@@ -1578,22 +1578,22 @@ PyObject *setModel(PyObject *self, PyObject *args) {
     if(NCPU>1 && (doAmpClos || doPhClos)){printf("FAILED Closures cannot be used if NCPU>1!\n"); fflush(stdout); PyObject *ret = Py_BuildValue("i",-2); return ret;};
 
 
-    mod.models = (int *)PyArray_DATA(modArr);
-    mod.Hessian = (double *)PyArray_DATA(HessArr);
-    mod.Gradient = (double *)PyArray_DATA(GradArr);
-    mod.dpar = (double *)PyArray_DATA(dparArr);
-    mod.muRA = (double *)PyArray_DATA(propRA);
-    mod.muDec = (double *)PyArray_DATA(propDec);
-    vis.phaseCenter = (double *)PyArray_DATA(refpos);
-    mod.triSpec = (int *)PyArray_DATA(triSpec);
+    mod.models = (int *)PyArray_DATA((PyArrayObject*)modArr);
+    mod.Hessian = (double *)PyArray_DATA((PyArrayObject*)HessArr);
+    mod.Gradient = (double *)PyArray_DATA((PyArrayObject*)GradArr);
+    mod.dpar = (double *)PyArray_DATA((PyArrayObject*)dparArr);
+    mod.muRA = (double *)PyArray_DATA((PyArrayObject*)propRA);
+    mod.muDec = (double *)PyArray_DATA((PyArrayObject*)propDec);
+    vis.phaseCenter = (double *)PyArray_DATA((PyArrayObject*)refpos);
+    mod.triSpec = (int *)PyArray_DATA((PyArrayObject*)triSpec);
 
     cosDecRef = cos(vis.phaseCenter[1]);
     sinDecRef = sin(vis.phaseCenter[1]);
 
 
 
-    ncomp = PyArray_DIM(modArr,0);
-    npar = PyArray_DIM(GradArr,0);
+    ncomp = PyArray_DIM((PyArrayObject*)modArr,0);
+    npar = PyArray_DIM((PyArrayObject*)GradArr,0);
     Nants = (int) PyList_Size(parDep);
     Nbas = Nants*(Nants-1)/2;
 
@@ -1721,8 +1721,8 @@ PyObject *setModel(PyObject *self, PyObject *args) {
     mod.parAnt = new int*[Nants];
 
     for (i=0;i<Nants;i++){
-      mod.nparAnt[i] = PyArray_DIM(PyList_GetItem(parDep,i),0);
-      mod.parAnt[i] = (int *)PyArray_DATA(PyList_GetItem(parDep,i));
+      mod.nparAnt[i] = PyArray_DIM((PyArrayObject*)PyList_GetItem(parDep,i),0);
+      mod.parAnt[i] = (int *)PyArray_DATA((PyArrayObject*)PyList_GetItem(parDep,i));
     };
 
 
@@ -1736,7 +1736,7 @@ PyObject *setModel(PyObject *self, PyObject *args) {
         mod.Gain[IF][j] = new cplx64*[mod.nparAnt[j]];
         for (i=0;i<mod.nparAnt[j];i++){
           tempArr = PyList_GetItem(PyList_GetItem(PyList_GetItem(aG,IF),j),i);
-          mod.Gain[IF][j][i] = (cplx64 *)PyArray_DATA(tempArr);
+          mod.Gain[IF][j][i] = (cplx64 *)PyArray_DATA((PyArrayObject*)tempArr);
         };
       };
 
@@ -1747,8 +1747,8 @@ PyObject *setModel(PyObject *self, PyObject *args) {
 
 
 
-    HankelOrder = PyArray_DIM(PyList_GetItem(VarArr,0),1)-NparMax;
-    maxnchan = PyArray_DIM(PyList_GetItem(VarArr,0),2);
+    HankelOrder = PyArray_DIM((PyArrayObject*)PyList_GetItem(VarArr,0),1)-NparMax;
+    maxnchan = PyArray_DIM((PyArrayObject*)PyList_GetItem(VarArr,0),2);
 //    delete[] mod.vars;
 //    delete[] mod.fixp;
 
@@ -1758,13 +1758,13 @@ PyObject *setModel(PyObject *self, PyObject *args) {
 
     for (i=0; i<(npar+1); i++) {
       tempArr = PyList_GetItem(VarArr,i);
-      mod.vars[i] = (double *)PyArray_DATA(tempArr);
+      mod.vars[i] = (double *)PyArray_DATA((PyArrayObject*)tempArr);
     };
 
 
     for (i=0; i<(npar+1); i++) {
       tempArr = PyList_GetItem(FixArr,i);
-      mod.fixp[i] = (double *)PyArray_DATA(tempArr);
+      mod.fixp[i] = (double *)PyArray_DATA((PyArrayObject*)tempArr);
     };
 
 
@@ -1987,9 +1987,9 @@ if (result != 0){ret = Py_BuildValue("i",result); return ret;};
 //double *Delays = new double[Nants];
 //double *Phases = new double[Nants];
 
-double *Delays = (double *)PyArray_DATA(PyList_GetItem(gainList,0));
-double *Rates = (double *)PyArray_DATA(PyList_GetItem(gainList,1));
-double *Phases = (double *)PyArray_DATA(PyList_GetItem(gainList,2));
+double *Delays = (double *)PyArray_DATA((PyArrayObject*)PyList_GetItem(gainList,0));
+double *Rates = (double *)PyArray_DATA((PyArrayObject*)PyList_GetItem(gainList,1));
+double *Phases = (double *)PyArray_DATA((PyArrayObject*)PyList_GetItem(gainList,2));
 double *Bins = new double[2];
 
 ErrStat = FringeFit->getRates(Rates);
