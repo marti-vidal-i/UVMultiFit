@@ -2,6 +2,12 @@
 #               EU ALMA Regional Center. Nordic node.
 # Copyright (c) Ivan Marti-Vidal 2024.
 #               Universitat de Valencia (Spain).
+# Copyright (c) 2025-2026 Behzad Bojnordi Arbab.
+#               Chalmers University of Technology (Sweden).
+#
+# Modified 2025-2026 by B. Bojnordi Arbab: nested sampling with dynesty
+# (method='dynesty'), periodic parameters, excluded prior regions,
+# checkpoint/resume. See Changelog.txt.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -560,8 +566,8 @@ __docformat__ = 'reStructuredText'
 import os, sys
 global goodclib, ms, tb
 
-__version__ = "3.1"
-date = 'APR 2024'     
+__version__ = "3.2"
+date = 'DEC 2026'     
 
 
 
@@ -610,7 +616,7 @@ if not goodclib:
 
 
 import sys
-
+import math
 import time
 import numpy as np
 import scipy as sp
@@ -1526,7 +1532,7 @@ This function should not be called directly by the user."""
     vic = self.var[i].count
     checkpars = self.var[i].split(',')
     nfuncs = sum(list(map(vic,lf))) # 2*(self.var[i].count('GaussLine')+self.var[i].count('LorentzLine'))
-    paridx = zip([m.start()+1 for m in re.finditer('\[',self.var[i])],[m.start() for m in re.finditer('\]',self.var[i])])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',self.var[i])],[m.start() for m in re.finditer(r'\]',self.var[i])])
     maxpar = max([maxpar]+list(map(float,[self.var[i][ss[0]:ss[1]] for ss in paridx])))
     if not component in self.implemented:
       msg = '\nModel component \''+str(component)+'\' is not known!\n'
@@ -1544,7 +1550,7 @@ This function should not be called directly by the user."""
     return False
 
 # Get the overal number of parameters (i.e., from the variables AND the scalefix string):
-  paridx = zip([m.start()+1 for m in re.finditer('\[',self.scalefix)],[m.start() for m in re.finditer('\]',self.scalefix)])
+  paridx = zip([m.start()+1 for m in re.finditer(r'\[',self.scalefix)],[m.start() for m in re.finditer(r'\]',self.scalefix)])
   maxpar = max([maxpar]+list(map(float,[self.scalefix[ss[0]:ss[1]] for ss in paridx])))
 
 
@@ -1554,27 +1560,27 @@ This function should not be called directly by the user."""
 #  self.NgainAnts = {}
   for key in self.phase_gainsNuT:
     term = self.phase_gainsNuT[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 
   for key in self.amp_gainsNuT:
     term= self.amp_gainsNuT[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 
   for key in self.phase_gainsNu:
     term = self.phase_gainsNu[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 
   for key in self.amp_gainsNu:
     term= self.amp_gainsNu[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 
   for key in self.phase_gainsT:
     term = self.phase_gainsT[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 
 #  self._printInfo('\n AMPS: \n' + str(self.amp_gainsT))
@@ -1582,7 +1588,7 @@ This function should not be called directly by the user."""
   for key in self.amp_gainsT:
  #   print paridx, maxpar, self.amp_gainsT[key]
     term= self.amp_gainsT[key]
-    paridx = zip([m.start()+1 for m in re.finditer('\[',term)],[m.start() for m in re.finditer('\]',term)])
+    paridx = zip([m.start()+1 for m in re.finditer(r'\[',term)],[m.start() for m in re.finditer(r'\]',term)])
     maxpar = max([maxpar]+list(map(float,[term[ss[0]:ss[1]] for ss in paridx])))
 #    print paridx, maxpar
 
@@ -3875,7 +3881,7 @@ Not to be called by the user."""
         tempstr = self.gainFunction[0][ni].replace('pieceWise(','pieceWise(t,').replace('t','t[:,__import__(\'numpy\').newaxis]').replace('nu0','%.12f'%self.freqs[0][0]).replace('box(','box(t,')
         modstr = 'self.phaseAntsFunc['+str(ni)+'] = lambda t,nu,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
         for p0 in parpos:
           p1 = tempstr[p0:].find(']')+p0
           self.parDependence[ni].append(1+int(tempstr[p0+2:p1]))
@@ -3892,7 +3898,7 @@ Not to be called by the user."""
 
         modstr = 'self.ampAntsFunc['+str(ni)+'] = lambda t,nu,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
         for p0 in parpos:
           p1 = tempstr[p0:].find(']')+p0
           self.parDependence[ni].append(1+int(tempstr[p0+2:p1]))
@@ -3918,7 +3924,7 @@ Not to be called by the user."""
 
         modstr = 'self.phaseAntsFuncNu['+str(ni)+'] = lambda nu,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
         for p0 in parpos:
           p1 = tempstr[p0:].find(']')+p0
           self.parDependence[ni].append(1+int(tempstr[p0+2:p1]))
@@ -3939,7 +3945,7 @@ Not to be called by the user."""
 
         modstr = 'self.ampAntsFuncNu['+str(ni)+'] = lambda nu,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
         for p0 in parpos:
           p1 = tempstr[p0:].find(']')+p0
           self.parDependence[ni].append(1+int(tempstr[p0+2:p1]))
@@ -3967,7 +3973,7 @@ Not to be called by the user."""
 
         modstr = 'self.phaseAntsFuncT['+str(ni)+'] = lambda t,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
 
      #   print '\n\n parpos: \n',parpos
 
@@ -3994,7 +4000,7 @@ Not to be called by the user."""
 
         modstr = 'self.ampAntsFuncT['+str(ni)+'] = lambda t,p: '+tempstr
 
-        parpos = [x.start() for x in re.finditer('p\[', tempstr)]
+        parpos = [x.start() for x in re.finditer(r'p\[', tempstr)]
         for p0 in parpos:
           p1 = tempstr[p0:].find(']')+p0
           self.parDependence[ni].append(1+int(tempstr[p0+2:p1]))
@@ -4490,7 +4496,7 @@ from the MINUIT package."""
             res2[:] = resaux
             resaux[:] = res
           if np.mod(mi+1,2) == 0: # (i.e., orders n=1,2,3...)
-            tempvar.append(res/m1*np.power(-1.,(mi-1)/2)/np.power(np.math.factorial((mi-1)/2),2.))
+            tempvar.append(res/m1*np.power(-1.,(mi-1)/2)/np.power(math.factorial((mi-1)//2),2.))
 
       return tempvar
 
