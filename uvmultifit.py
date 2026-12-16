@@ -566,7 +566,7 @@ __docformat__ = 'reStructuredText'
 import os, sys
 global goodclib, ms, tb
 
-__version__ = "3.1.1"
+__version__ = "3.2"
 date = 'DEC 2026'     
 
 

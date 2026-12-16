@@ -1,3 +1,5 @@
+- 3.2: Added Bayesian fitting by (dynamic) nested sampling with dynesty (method='dynesty'; B. Bojnordi Arbab): posterior samples and evidence saved to an .npz file, parameters with periodic boundaries, excluded prior regions, and checkpoint/resume. Least-squares fits are unchanged.
+
 - 3.1.1: Preparation for version 3.2. Updated the code and TEST_SUITE, to
 adapt it to the new numpy and CASA versions (6.7.x).
 
