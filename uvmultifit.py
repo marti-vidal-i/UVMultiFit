@@ -656,6 +656,466 @@ greetings +=   ' ###############################################################
 
 
 
+############################################
+#
+#  NESTED SAMPLING WITH DYNESTY (method='dynesty'). Added in 3.2.
+#
+
+from typing import NamedTuple
+import inspect
+
+def extract_results(results, dynamic_status=False):
+    """
+    Extract the elements within the results object and return them as a dictionary of numpy arrays.
+    This is useful to save the results in a file.
+    """
+    dict = results.asdict()
+    dict.update({
+        'weights': results.importance_weights(),
+        'dynamic': dynamic_status,
+    })
+    dict = {key: np.array(value) if not isinstance(value, np.ndarray) else value 
+              for key, value in dict.items()}
+    return dict
+
+
+def save_results(results_dict, outfile, type=None):
+    """
+    Extract the arrays within the results object and save all in an npz file.
+    """
+    if outfile.endswith('.uvfit'):
+        file_name = outfile[:-6] + f'_{type}.npz'
+    elif outfile is not None:
+        file_name = outfile
+    else:
+        file_name = f'dynesty_results_{type}.npz'
+
+    np.savez(file_name, **results_dict)
+    print(f"Results saved to {file_name}")
+
+
+def _dynesty_backup_prefix(outfile):
+    """
+    Where dynesty_explorer writes its timestamped copy of the results for a fit
+    saved to outfile: a 'temporary' folder beside outfile, named after it (minus
+    .uvfit), so the copy stays in the fit's own output directory and two fits
+    finishing in the same second never share a name.
+    """
+    out_dir, out_name = os.path.split(outfile)
+    if out_name.endswith('.uvfit'):
+        out_name = out_name[:-6]
+    return os.path.join(out_dir, 'temporary', out_name)
+
+
+def uniform_prior(u, bounds, periodic=None):
+    """
+    Uniform prior for the dynesty package.
+    """
+    u = np.array(u, dtype=float)
+    if periodic:
+        u[periodic] = np.mod(u[periodic], 1.0)
+    left = bounds[:,0]
+    right = bounds[:,1]
+    x = (right-left) * u + left
+    return x
+
+
+def prior_fraction_allowed(exclude_func, bounds, seed=None, npoints=100000):
+    """
+    The fraction of the prior box that exclude_func allows, and its error, from
+    random points in the box. ln Z - ln(fraction) is the evidence for the prior
+    renormalised to the allowed part.
+    """
+    bounds = np.asarray(bounds, dtype=float)
+    points = bounds[:, 0] + (bounds[:, 1] - bounds[:, 0])*np.random.default_rng(seed).random((npoints, len(bounds)))
+    fraction = np.mean([not exclude_func(p) for p in points])
+    if fraction == 0:
+        raise ValueError("exclude_func excludes the whole prior box")
+    return fraction, np.sqrt(fraction*(1 - fraction)/npoints)
+
+
+def mean_and_cov_periodic(samples, weights, bounds, periodic):
+    """
+    dynesty.utils.mean_and_cov, but a periodic parameter (e.g. a PA) gets its circular
+    mean: its samples are first shifted by whole periods to within half a period of
+    that mean, so a posterior across the box edge (near both 0 and 180 deg) is not
+    averaged to the middle of the box.
+    """
+    import dynesty
+    samples = np.array(samples)
+    for i in (periodic or []):
+        low, period = bounds[i][0], bounds[i][1] - bounds[i][0]
+        angle = 2*np.pi*(samples[:, i] - low)/period
+        centre = low + period/(2*np.pi)*np.arctan2(np.sum(weights*np.sin(angle)), np.sum(weights*np.cos(angle)))
+        samples[:, i] = centre + np.mod(samples[:, i] - centre + period/2, period) - period/2
+    mean, cov = dynesty.utils.mean_and_cov(samples, weights)
+    for i in (periodic or []):      # put the mean back into the box
+        mean[i] = bounds[i][0] + np.mod(mean[i] - bounds[i][0], bounds[i][1] - bounds[i][0])
+    return mean, cov
+
+def resolve_periodic_indices(periodic, ndim, p_names=None):
+    """
+    The sorted indices of the periodic parameters, or None if there are none.
+    `periodic` is an index, a parameter name (matched against p_names, ignoring
+    case), or a list of these. Raises ValueError for anything it cannot match.
+    """
+    if periodic is None or (isinstance(periodic, str) and not periodic.strip()):
+        return None
+    if isinstance(periodic, (str, int, float, np.number)):
+        periodic = [periodic]
+    names = [str(name).strip().lower() for name in (p_names or [])]
+    indices = set()
+    for entry in periodic:
+        if isinstance(entry, str) and entry.strip().lower() in names:
+            indices.add(names.index(entry.strip().lower()))
+        elif isinstance(entry, (int, np.integer)) and not isinstance(entry, bool) and -ndim <= entry < ndim:
+            indices.add(int(entry) % ndim)           # a negative index counts from the end
+        else:
+            raise ValueError("periodic entry %r is neither one of the parameter names %s nor an index "
+                             "from 0 to %i" % (entry, list(p_names or []), ndim - 1))
+    return sorted(indices) or None
+
+
+def describe_periodic(periodic, bounds=None, p_names=None):
+    """
+    Return a list of human-readable descriptions of the resolved periodic
+    parameter indices, quoting the implied period taken from ``bounds``.
+    """
+    if not periodic:
+        return []
+    lines = []
+    for index in periodic:
+        if p_names is not None and index < len(p_names):
+            name = str(p_names[index])
+        else:
+            name = 'p[%i]' % index
+        if bounds is None or bounds[index] is None:
+            lines.append('index %i (%s)' % (index, name))
+            continue
+        try:
+            low, high = float(bounds[index][0]), float(bounds[index][1])
+        except (TypeError, ValueError):
+            lines.append('index %i (%s): WARNING - boundaries %r are not finite, '
+                         'so its period is undefined' % (index, name, bounds[index]))
+            continue
+        lines.append('index %i (%s): period = %.6g, from boundaries [%.6g, %.6g]'
+                     % (index, name, high - low, low, high))
+    return lines
+
+
+def quiet_func_global(x, func, verbose=False, exclude_func=None):
+    """
+    Wrapper function to convert chi-square to log-likelihood.
+    """
+    if exclude_func is not None and exclude_func(x):
+        return -np.inf
+    return -0.5 * func(x, verbose=verbose)
+
+
+class RebindableLoglike:
+    """
+    Picklable stand-in for the log-likelihood dynesty checkpointing hands to
+    pickle. Wraps the loglike partial (func=mymodel.ChiSquare, closing over
+    the modeler's visibility data and _uvmultimodel C pointers) so that
+    dynesty's checkpoint doesn't try to serialise that payload: __getstate__
+    drops the real callable, and rebind() restores it after a restore().
+    """
+    def __init__(self, func):
+        self._func = func
+
+    def __call__(self, x):
+        return self._func(x)
+
+    def __getstate__(self):
+        return {'_func': None}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+    def rebind(self, func):
+        self._func = func
+
+
+try:
+    import dynesty as _dynesty
+except ImportError:                     # no dynesty, no checkpoints to plot
+    _dynesty = None
+
+if _dynesty is not None:
+    class CheckpointCallbackSampler(_dynesty.DynamicNestedSampler):
+        """Calls checkpoint_callback(results, checkpoint_file) after each checkpoint. A failing
+        callback never stops the fit; it is not pickled (a resumed run sets its own)."""
+        checkpoint_callback = None
+
+        def save(self, fname):
+            super(CheckpointCallbackSampler, self).save(fname)
+            if self.checkpoint_callback is not None:
+                try:
+                    self.checkpoint_callback(self.results, fname)
+                except Exception as error:
+                    print("dynesty checkpoint callback failed ({}: {})".format(type(error).__name__, error))
+
+        def __getstate__(self):
+            state = super(CheckpointCallbackSampler, self).__getstate__()
+            state.pop('checkpoint_callback', None)
+            return state
+
+    CheckpointPlottingSampler = CheckpointCallbackSampler   # its name in older checkpoints
+else:
+    CheckpointCallbackSampler = CheckpointPlottingSampler = None
+
+
+class _SplitNSopts(NamedTuple):
+    """Where a dynesty tuning option ends up, once _split_ns_opts has sorted it."""
+    for_constructor: dict   # -> dynesty.[Dynamic]NestedSampler(...)
+    for_run_nested: dict    # -> sampler.run_nested(...)
+
+
+# Sampler settings that dynesty_explorer already passes explicitly, mapped to
+# where the caller is supposed to set them. Putting one of these in NSopts
+# would reach the constructor twice ("got multiple values for keyword
+# argument"), so they are rejected with a pointer to the right place instead.
+_NS_MANAGED_ELSEWHERE = {
+    'nlive': 'NStune[1] (--dynamic-nlive)',
+    'bound': 'NStune[8]',
+    'sample': 'NStune[9] (--sample)',
+    'periodic': "the 'periodic' keyword",
+}
+
+
+def _split_ns_opts(nsopts, constructor, run_nested):
+    """
+    Sort a flat dict of dynesty tuning options (from the `NSopts` keyword)
+    into the two places dynesty actually accepts them: the sampler
+    constructor (e.g. dynesty.DynamicNestedSampler) and its run_nested(...)
+    method. Which one each key belongs to is discovered by checking
+    both signatures.
+
+    An unrecognised key raises immediately instead of being silently dropped.
+    """
+    if not nsopts:
+        return _SplitNSopts(for_constructor={}, for_run_nested={})
+
+    clashing = sorted(set(nsopts) & set(_NS_MANAGED_ELSEWHERE))
+    if clashing:
+        raise ValueError(
+            "NSopts key(s) %r are already set by dynesty_explorer; set them via %s instead."
+            % (clashing, ", ".join(_NS_MANAGED_ELSEWHERE[k] for k in clashing)))
+
+    constructor_params = set(inspect.signature(constructor).parameters)
+    run_nested_params = set(inspect.signature(run_nested).parameters)
+
+    for_constructor, for_run_nested, unrecognised = {}, {}, []
+    for key, value in nsopts.items():
+        if key in run_nested_params:
+            for_run_nested[key] = value
+        elif key in constructor_params:
+            for_constructor[key] = value
+        else:
+            unrecognised.append(key)
+
+    if unrecognised:
+        valid_keys = sorted((constructor_params | run_nested_params) - set(_NS_MANAGED_ELSEWHERE))
+        raise ValueError("Unknown NSopts key(s) %r. Valid keys: %s" % (unrecognised, valid_keys))
+
+    return _SplitNSopts(for_constructor=for_constructor, for_run_nested=for_run_nested)
+
+
+def dynesty_explorer(func, inp, bounds, nstune=[50,100,0.01,None,None,1,True,False,'multi','auto'], exclude_func=None,
+                     periodic=None, p_names=None, nsopts=None,
+                     # -- checkpointing (dynamic sampler only) --
+                     checkpoint_file=None, checkpoint_every=600, resume=False, checkpoint_callback=None,
+                     backup_prefix=None):
+    """
+    A wrapper function to call the dynesty package for nested sampling.
+    backup_prefix (from _dynesty_backup_prefix) names a timestamped copy of the
+    results, written as soon as sampling ends; None writes no copy.
+    """
+    print("dynesty_explorer: Starting dynesty nested sampling...")
+    import dynesty
+    from functools import partial
+
+    print("-----> inputs:", inp)
+    print("-----> bounds:", bounds)
+    bounds= np.array(bounds)
+
+    # Extract parameters from nstune
+    static_nlive = int(nstune[0])
+    dynamic_nlive = int(nstune[1])
+    dlogz = float(nstune[2])
+    maxiter = nstune[3]
+    maxcall = nstune[4]
+    if int(nstune[5]) > 1:
+        raise ValueError("NStune[5] = %s, but dynesty runs on one process: set NStune[5] = 1. The "
+                         "likelihood already runs in parallel on UVMultiFit's NCPU threads." % nstune[5])
+    run_static = bool(nstune[6])
+    run_dynamic = bool(nstune[7])
+    # NStune[10] used to hold the periodic parameters; the 'periodic' keyword
+    # replaced it, so an eleventh entry would now be silently lost.
+    if len(nstune) > 10:
+        raise ValueError("NStune has %i entries, but only 10 are read: pass periodic parameters "
+                         "with the 'periodic' keyword, not as NStune[10]." % len(nstune))
+
+    if len(nstune) > 8:
+        bound = str(nstune[8])
+    else:
+        bound = 'multi'
+        
+    if len(nstune) > 9:
+        sample = str(nstune[9])
+    else:
+        sample = 'auto'
+
+    # Additional dynesty tuning options (walks, n_effective, rstate, ...).
+    nsopts = dict(nsopts) if nsopts else {}
+    seed = nsopts.pop('seed', None)
+    if seed is not None and 'rstate' not in nsopts:
+        nsopts['rstate'] = np.random.default_rng(seed)
+
+    # dynesty only honours 'walks'/'slices' when the sampler is named
+    # explicitly: with sample='auto' it builds the sampler with its own
+    # default step count (ndim+20 for rwalk, ndim+3 for rslice) and never
+    # looks at these. Silently ignoring a step count the user deliberately
+    # lowered would hand them an unchanged runtime with no explanation, so
+    # refuse the combination instead.
+    step_opts = sorted({'walks', 'slices'} & set(nsopts))
+    if step_opts and sample == 'auto':
+        auto_pick = 'unif' if len(inp) < 10 else ('rwalk' if len(inp) <= 20 else 'rslice')
+        raise ValueError(
+            "NSopts %r has no effect while sample='auto' -- dynesty then uses its own "
+            "default step count. Name the sampler explicitly (for %i parameters 'auto' "
+            "would pick '%s', so pass sample='%s' via NStune[9] / --sample)."
+            % (step_opts, len(inp), auto_pick, auto_pick))
+
+    if nsopts:
+        print("additional dynesty options (NSopts):", nsopts)
+
+    print("bounds method:", bound)
+    print("sampling method:", sample)
+
+    loglike = partial(quiet_func_global, func=func, verbose=False, exclude_func=exclude_func)
+    ndim=len(inp)
+    periodic = resolve_periodic_indices(periodic, ndim, p_names=p_names)
+    prior_transform = partial(uniform_prior, bounds=bounds, periodic=periodic)
+    # dynesty 3.1.0 handles periodic parameters correctly only with sample='rwalk' (which
+    # 'auto' picks for 10-20 parameters). With other samplers they are not passed on: the
+    # box edges then act as walls, which is still correct for a box of exactly one period.
+    uses_rwalk = sample == 'rwalk' or (sample == 'auto' and 10 <= ndim <= 20)
+    dynesty_periodic = periodic if uses_rwalk else None
+    if periodic is None:
+        print("periodic parameters: none")
+    else:
+        print("periodic parameters (indices):", periodic)
+        for line in describe_periodic(periodic, bounds=bounds, p_names=p_names):
+            print("    periodic", line)
+        if not uses_rwalk:
+            print("    not passed to dynesty (only 'rwalk' wraps them correctly): the box edges act as walls")
+
+    # With exclude_func, dynesty's ln Z is for the whole prior box: it is renormalised below.
+    frac_allowed, frac_allowed_err = 1.0, 0.0
+    if exclude_func is not None:
+        frac_allowed, frac_allowed_err = prior_fraction_allowed(exclude_func, bounds, seed=seed)
+        print("exclude_func allows a fraction %.5f +- %.5f of the prior box" % (frac_allowed, frac_allowed_err))
+
+    sresults_dict = {}
+    if run_static:
+      print("-----> Starting static nested sampling...")
+      time0 = time.time()
+      ns_opts = _split_ns_opts(nsopts, dynesty.NestedSampler, dynesty.NestedSampler.run_nested)
+      ns_opts.for_run_nested.setdefault('dlogz', dlogz)
+      ns_opts.for_run_nested.setdefault('maxiter', maxiter)
+      ns_opts.for_run_nested.setdefault('maxcall', maxcall)
+      sampler = dynesty.NestedSampler(loglike, prior_transform, ndim,
+                                    nlive=static_nlive, bound=bound, sample=sample, periodic=dynesty_periodic,
+                                    **ns_opts.for_constructor)
+      sampler.run_nested(**ns_opts.for_run_nested)
+      print("\n-----> Finished static nested sampling in {:.0f} minutes and {:.0f} seconds.\n".format((time.time()-time0)/60, (time.time()-time0)%60))
+
+      sresults = sampler.results
+      sresults_dict = extract_results(sresults, dynamic_status=False)
+
+    # "Dynamic" nested sampling.
+    if run_dynamic:
+      print("\n-----> Starting dynamic nested sampling...")
+      time0 = time.time()
+      ns_opts = _split_ns_opts(nsopts, dynesty.DynamicNestedSampler,
+                               dynesty.DynamicNestedSampler.run_nested)
+      ns_opts.for_run_nested.setdefault('dlogz_init', dlogz)
+      if maxiter is not None:
+          ns_opts.for_run_nested.setdefault('maxiter', maxiter)
+      if maxcall is not None:
+          ns_opts.for_run_nested.setdefault('maxcall', maxcall)
+
+      if checkpoint_file is not None:
+          ns_opts.for_run_nested['checkpoint_file'] = checkpoint_file
+          ns_opts.for_run_nested['checkpoint_every'] = checkpoint_every
+
+      if resume and checkpoint_file is not None and os.path.exists(checkpoint_file):
+          print("dynesty_explorer: resuming checkpoint from", checkpoint_file)
+          dsampler = dynesty.DynamicNestedSampler.restore(checkpoint_file)
+          # Rebind the real likelihood on every sampler restore() hands back --
+          # a DynamicSampler shares one RebindableLoglike with its inner .sampler
+          # and, once one exists, .batch_sampler.
+          for cur in (dsampler, getattr(dsampler, 'sampler', None), getattr(dsampler, 'batch_sampler', None)):
+              if cur is not None:
+                  cur.loglikelihood.loglikelihood.func.rebind(loglike)
+          if CheckpointCallbackSampler is not None:
+              if not isinstance(dsampler, CheckpointCallbackSampler):
+                  dsampler.__class__ = CheckpointCallbackSampler    # a checkpoint of a plain DynamicNestedSampler
+              dsampler.checkpoint_callback = checkpoint_callback    # this run's callback, or none
+          ns_opts.for_run_nested['resume'] = True
+          dsampler.run_nested(**ns_opts.for_run_nested)
+      else:
+          wrapped_loglike = RebindableLoglike(loglike) if checkpoint_file is not None else loglike
+          # with checkpoints, a sampler that calls checkpoint_callback after each one
+          sampler_class = (CheckpointCallbackSampler if checkpoint_file is not None and CheckpointCallbackSampler is not None
+                           else dynesty.DynamicNestedSampler)
+          dsampler = sampler_class(wrapped_loglike, prior_transform, ndim, nlive=dynamic_nlive,
+                                   sample=sample, bound=bound, periodic=dynesty_periodic,
+                                   **ns_opts.for_constructor)
+          if sampler_class is CheckpointCallbackSampler:
+              dsampler.checkpoint_callback = checkpoint_callback
+          dsampler.run_nested(**ns_opts.for_run_nested)
+
+      print("\n-----> Finished dynamic nested sampling in {:.0f} minutes and {:.0f} seconds.\n".format(
+        (time.time()-time0)/60, (time.time()-time0)%60))
+      dresults = dsampler.results
+
+    time_stamp = time.strftime("%Y-%m-%d_%H:%M:%S", time.localtime())
+    if run_static and run_dynamic:
+        print("-----> Merging static and dynamic results...")
+        results = dynesty.utils.merge_runs([sresults, dresults])
+        kind = 'merged'
+    elif run_dynamic:
+        results = dresults
+        kind = 'dynamic'
+    elif run_static:
+        results = sresults
+        kind = 'static'
+    results_dict = extract_results(results, dynamic_status=True)
+
+    # dynesty's 'logz' is for the whole prior box; add it renormalised to the allowed part
+    results_dict['prior_fraction_allowed'] = np.array(frac_allowed)
+    results_dict['logz_renormalised'] = np.array(results['logz'][-1] - np.log(frac_allowed))
+    results_dict['logzerr_renormalised'] = np.array(np.hypot(results['logzerr'][-1], frac_allowed_err/frac_allowed))
+
+    # Crash insurance, in case the fit stops before fit() saves the npz: a copy
+    # in a 'temporary' folder beside the fit's outfile, never outside it.
+    if backup_prefix is not None:
+        os.makedirs(os.path.dirname(backup_prefix) or '.', exist_ok=True)
+        save_results(results_dict, outfile=f"{backup_prefix}_{kind}_{time_stamp}.npz")
+
+    samples = results['samples']
+    weights = results.importance_weights()
+    mean, cov = mean_and_cov_periodic(samples, weights, bounds, periodic)
+    Chi2 = float(results_dict['logz_renormalised'])
+    print("-----> mean:", mean)
+    print("-----> covariance:", cov)
+    return [mean, cov, Chi2], sresults_dict, results_dict
+
+
+
+
 class uvmultifit(object):
  """This is the main UVMultiFit class. 
 
@@ -806,7 +1266,7 @@ flexible and powerful tool for your advanced visibility-based analysis.
   well estimated in his/her dataset.
 **method** : `str` 
   Method to use in the chi-square minimization. Default is ``simplex``. Possible values 
-  are ``simplex`` and ``levenberg``. Sometimes, the least-squares minimization may not 
+  are ``simplex``, ``levenberg`` and ``dynesty``. Sometimes, the least-squares minimization may not 
   converge well with the *Levenberg-Marquardt* method (if the model is complicated and/or 
   the uv coverage is quite sparse). *Levenberg-Marquardt* also requires a lot of memory, 
   so may not be very convenient if the datasets are very large. In these cases, a Chi 
@@ -815,6 +1275,15 @@ flexible and powerful tool for your advanced visibility-based analysis.
 
   .. warning:: The SIMPLEX method does not currently provide parameter uncertainties. 
                It just returns the reduced Chi squared!
+
+  Unlike the other two methods, ``dynesty`` (added in 3.2) does not minimize the
+  chi-square: it samples the posterior by nested sampling, with the dynesty package
+  (which must be installed) and a uniform prior inside the box given by ``bounds``,
+  so every parameter needs two finite bounds. It also estimates the Bayesian
+  evidence (ln Z). The posterior samples and ln Z are saved to an ``.npz`` file named
+  after ``outfile``; in ``outfile`` itself, the "Red. Chi Sq." column holds ln Z and
+  the uncertainties are the posterior standard deviations. It needs
+  ``OneFitPerChannel=False``. See ``NStune``, ``NSopts`` and ``periodic``.
 
 **write** : `str` 
   The kind of information to store in the measurement set(s) after the fit. 
@@ -866,6 +1335,103 @@ flexible and powerful tool for your advanced visibility-based analysis.
 
 * ``LMtune[4]`` -> (optional) Maximum relative error allowed for the parameters. 
   Default: 1.e-6. If it is not provided, then ``LMtune[4] = LMtune[2]``
+
+**NStune** : `list` 
+  Used to fine-tune the Nested Sampling algorithm (using either static or dynamic 
+  nested sampling). The meaning of the list elements is:
+  
+* ``NStune[0]`` -> Number of live points for static nested sampling. Default is 50.
+
+* ``NStune[1]`` -> Number of live points for dynamic nested sampling. Default is 100.
+
+* ``NStune[2]`` -> Target accuracy for evidence (dlogz). Default is 0.01.
+
+* ``NStune[3]`` -> Maximum number of iterations. Default is None (no limit).
+
+* ``NStune[4]`` -> Maximum number of function calls. Default is None (no limit).
+
+* ``NStune[5]`` -> Must be 1 (the default): dynesty runs on one process, and the likelihood
+  runs in parallel on ``NCPU`` threads of the C++ engine. Larger values raise an error.
+
+* ``NStune[6]`` -> Run static nested sampling. Default is False.
+
+* ``NStune[7]`` -> Run dynamic nested sampling. Default is True.
+
+* ``NStune[8]`` -> Bounding method. Options: 'none', 'single', 'multi', 'balls', 'cubes'. Default is 'multi'.
+
+* ``NStune[9]`` -> Sampling method. Options: 'auto', 'unif', 'rwalk', 'slice', 'rslice'. Default is 'auto'.
+
+  Parameters with periodic boundaries are set with the ``periodic`` keyword (an eleventh
+  entry, which earlier versions read for them, now raises an error).
+
+**NSopts** : `dict`
+  Default is None. Extra dynesty tuning options, for keys that ``NStune`` has no
+  slot for (``NStune`` is a fixed-position list; this is the place for anything
+  else). Only used by ``method='dynesty'``. Each key is passed to whichever of
+  ``dynesty.DynamicNestedSampler``/``NestedSampler``'s constructor or its
+  ``run_nested()`` actually accepts it (matched by introspecting both signatures,
+  so this stays correct across dynesty versions); an unrecognised key raises
+  immediately rather than being silently ignored. Useful keys include:
+
+* ``walks`` -> number of random-walk steps per proposal for ``sample='rwalk'``
+  (which is what ``sample='auto'`` resolves to for 10-20 parameters). Dynesty's
+  own default is ``ndim + 20``; the number of likelihood calls per accepted
+  sample scales with this, so lowering it (e.g. to 25) directly cuts runtime.
+
+* ``n_effective`` -> target effective sample size that stops the dynamic run.
+  Dynesty's own default is ``max(ndim**2, 10000)``; for typical posterior
+  summaries (medians, credible intervals) a few thousand is already ample.
+
+* ``maxiter`` / ``maxcall`` -> hard caps on iterations/likelihood calls for the
+  dynamic run. ``NStune[3]``/``NStune[4]`` are honoured as defaults for these
+  (previously they were parsed but silently dropped on the dynamic-sampling
+  path); an explicit ``NSopts`` entry overrides them.
+
+* ``seed`` -> an integer, turned into a ``numpy.random.Generator`` and passed
+  as dynesty's ``rstate``, for a reproducible run. (An explicit ``rstate`` key
+  is honoured as-is if given instead.)
+
+**periodic** : `list`
+  Default is None. Selects the fitting parameters that have *periodic* boundary
+  conditions (only used by ``method='dynesty'``; the Levenberg-Marquardt and simplex
+  methods ignore it). Wrapping a parameter around the edges of its prior lets the
+  sampler move smoothly across the boundary instead of piling up against it, which
+  matters for angles: a position angle of 179 degrees and one of 1 degree are
+  neighbours, not opposite ends of the prior.
+
+  The selection may be given as:
+
+* a list of parameter indices, e.g. ``periodic=[5, 11]`` for ``p[5]`` and ``p[11]``.
+  Negative indices count from the end of the parameter vector.
+
+* a list of parameter *names*, e.g. ``periodic=['disc pos angle', 'Gaussian pos angle']``.
+  Names are matched case-insensitively against ``p_names``, which must then be given.
+
+* a single index or name, or any mixture of names and indices.
+
+  Only the ``'rwalk'`` sampler wraps them correctly in dynesty 3.1.0; with the others
+  the box edges stay hard walls (exact for a box of one period). The fitted value of a
+  periodic parameter is its circular posterior mean.
+
+.. warning:: dynesty wraps a periodic parameter around the edges of its *prior
+  range*, so the width of the boundaries given for that parameter is taken to be
+  its period. A position angle must therefore be given its full ``[0, 180]`` (or
+  ``[0, 360]``) range in ``bounds`` to wrap correctly -- narrowing the boundaries
+  of a periodic parameter silently changes its period.
+
+**p_names** : `list`
+  Default is None. Optional list of names for the fitting parameters, in the same
+  order as ``p_ini``. It is only used to resolve (and to report) a name-based
+  ``periodic`` selection, and must have the same length as ``p_ini``.
+
+**exclude_func** : `function`
+  Default is None (dynesty only). ``exclude_func(p)`` returns True where the prior is
+  zero. ln Z is renormalised to the allowed part of the box (``logz_renormalised``).
+
+**checkpoint_callback** : `function`
+  Default is None (dynesty only). Called as ``checkpoint_callback(results,
+  checkpoint_file)`` after each checkpoint, e.g. to plot the run so far.
+
 **only_flux** : `bool` 
   Default is False. If True, the program assumes that only the flux densities of all 
   components are going to be fitted. Furthermore, the fitting parameters shall be just 
@@ -1009,7 +1575,10 @@ Hopefully, this will release memory when gc.collect() is run."""
              fixed=[],fixedvar=[], scalefix='1.0', outfile = 'modelfit.dat',NCPU=4, pbeam=False,dish_diameter=0.0, gridpix=0,
              OneFitPerChannel=True,bounds=None,cov_return=False,finetune=False,uvtaper=0.0,method='levenberg',wgt_power=1.0,
              LMtune=[1.e-6,2.5,1.e-8,20,1.e-6],SMPtune=[1.e-4,1.e-1,200],only_flux=False, proper_motion = 0.0, HankelOrder=1,
-             phase_gains = {}, amp_gains = {}, phase_closure_Wgt = 0.0, amp_closure_Wgt = 0.0, trispec_refants = []):
+             phase_gains = {}, amp_gains = {}, phase_closure_Wgt = 0.0, amp_closure_Wgt = 0.0, trispec_refants = [],
+             NStune=[50,100,0.01,None,None,1,False,True, 'multi', 'auto'],
+             exclude_func=None, periodic=None, p_names=None, NSopts=None,
+             checkpoint_file=None, checkpoint_every=600, resume=False, checkpoint_callback=None):
   """ Just the constructor method, for class instantiation."""
   
   self.first_time = True
@@ -1018,6 +1587,7 @@ Hopefully, this will release memory when gc.collect() is run."""
 
  # self.pseudoInverse = bool(pseudoInverse)
  
+  self.exclude_func = exclude_func
   self.implemented = ['delta','disc','ring','Gaussian','sphere','bubble','expo','power-2','power-3','GaussianRing']
   numvars = [3,6,6,6,6,6,6,6,6,7] # Number of variables for the models
   self.isNumerical = ['GaussianRing'] # Models that need a series expansion for J0.
@@ -1067,6 +1637,15 @@ Hopefully, this will release memory when gc.collect() is run."""
   self.minDp = np.sqrt(np.finfo(np.float64).eps)
   self.LMtune = LMtune
   self.SMPtune = SMPtune
+  self.NStune = NStune
+  self.NSopts = NSopts
+  self.periodic = periodic
+  self.p_names = p_names
+  self.checkpoint_file = checkpoint_file
+  self.checkpoint_every = checkpoint_every
+  self.resume = resume
+  self.checkpoint_callback = checkpoint_callback    # f(results, checkpoint_file) after each checkpoint
+  self.periodic_indices = None    # filled in by _checkOrdinaryInputs()
   self.only_flux = only_flux
   self.proper_motion = proper_motion
   self.phase_center = phase_center
@@ -1660,6 +2239,55 @@ This function should not be called directly by the user."""
   if (self.bounds is not None) and (len(self.bounds) != len(self.p_ini)):
     self._printError('Length of \'bounds\' list (%i) is not equal to number of parameters (%i)!'%(len(self.bounds),len(self.p_ini)))
     return False        
+
+# dynesty fits all channels together: with OneFitPerChannel=True, fit() would
+# run Levenberg-Marquardt instead and then fail while saving the results.
+  if self.method == 'dynesty' and self.OneFitPerChannel:
+    self._printError('\nERROR: method=\'dynesty\' is not available yet with OneFitPerChannel=True.\n'
+                     'Set OneFitPerChannel=False to fit all channels together.\n')
+    return False
+
+# dynesty runs on one process (its likelihood runs on the C++ engine's NCPU
+# threads); fail before reading the data rather than after.
+  if self.method == 'dynesty' and self.NStune is not None and len(self.NStune) > 5 \
+     and int(self.NStune[5]) > 1:
+    self._printError('\nERROR in \'NStune\': NStune[5] = %s, but dynesty runs on one process. '
+                     'Set NStune[5] = 1; the likelihood already runs in parallel on NCPU threads.\n'
+                     %str(self.NStune[5]))
+    return False
+
+# NStune[10] used to hold the periodic parameters; the 'periodic' keyword
+# replaced it, so an eleventh entry would now be silently lost.
+  if self.method == 'dynesty' and self.NStune is not None and len(self.NStune) > 10:
+    self._printError('\nERROR in \'NStune\': it has %i entries, but only 10 are read. '
+                     'Pass periodic parameters with the \'periodic\' keyword, not as NStune[10].\n'
+                     %len(self.NStune))
+    return False
+
+# Resolve the selection of parameters with periodic boundaries (used by the
+# 'dynesty' method only) into a list of indices.
+  periodic_spec = self.periodic
+  if self.p_names is not None and len(self.p_names) != len(self.p_ini):
+    self._printError('Length of \'p_names\' list (%i) is not equal to number of parameters (%i)!'%(len(self.p_names),len(self.p_ini)))
+    return False
+  try:
+    self.periodic_indices = resolve_periodic_indices(periodic_spec, len(self.p_ini),
+                                                     p_names=self.p_names)
+  except ValueError as exc:
+    self._printError('\nERROR in \'periodic\': %s\n'%str(exc))
+    return False
+
+  if self.periodic_indices is not None:
+    if self.method != 'dynesty':
+      self._printInfo('\nWARNING: \'periodic\' is only used by the \'dynesty\' method; '
+                      'it is ignored by \'%s\'.\n'%str(self.method))
+    else:
+      self._printInfo('\nParameters with periodic boundaries:\n')
+      for line in describe_periodic(self.periodic_indices, bounds=self.bounds,
+                                    p_names=self.p_names):
+        self._printInfo('  %s\n'%line)
+      self._printInfo('  (dynesty takes the width of the boundaries of a periodic '
+                      'parameter as its period.)\n')
 
   return True
 
@@ -3336,7 +3964,19 @@ Parameters
     # Pre-fit with simplex:
     if self.method=='simplex':
          fitsimp = _mod_simplex(self.mymodel.ChiSquare,self.p_ini,args=(self.bounds,self.p_ini),disp=False,relxtol=self.SMPtune[0],relstep=self.SMPtune[1],maxiter=self.SMPtune[2]*len(self.p_ini))
-         fit = [fitsimp[0],np.zeros((len(self.p_ini),len(self.p_ini))),fitsimp[1]]
+         fit = [fitsimp[0],np.zeros((len(self.p_ini),len(self.p_ini))),fitsimp[1]]        # xval, covariance, chi2
+    elif self.method == 'dynesty':
+        # Dynamic nested sampling:
+        fit, sresults_dict, results_dict = dynesty_explorer(self.mymodel.ChiSquare, self.p_ini, self.bounds, self.NStune,
+                                                            exclude_func=self.exclude_func,
+                                                            periodic=self.periodic_indices, p_names=self.p_names,
+                                                            nsopts=self.NSopts,
+                                                            checkpoint_file=self.checkpoint_file,
+                                                            checkpoint_every=self.checkpoint_every,
+                                                            resume=self.resume,
+                                                            checkpoint_callback=self.checkpoint_callback,
+                                                            backup_prefix=_dynesty_backup_prefix(self.outfile) if save_file else None)
+        print("||\n||fit results: \n", fit)
 
     else:
 
@@ -3367,14 +4007,19 @@ Parameters
       ChiSq = fit[2]  # There are 0 'really-free' parameters?! Watch out!!
     Nvis = ndata
 
-    fiterrors = [np.sqrt(np.abs(fit[1][i,i])*ChiSq) for i in range(npars)]
-    covariance = fit[1]*ChiSq
+    if self.method == 'dynesty':  # fit[2] is ln Z: the posterior's own errors, not rescaled
+      ChiSq, covariance = fit[2], fit[1]
+      fiterrors = list(np.sqrt(np.diag(fit[1])))
+    else:
+      fiterrors = [np.sqrt(np.abs(fit[1][i,i])*ChiSq) for i in range(npars)]
+      covariance = fit[1]*ChiSq
 
 
 ######
 ##################
 
-  self._printInfo('\n The reduced Chi Squared will be set to 1 by re-scaling the visibility weights.\n') 
+  if self.method != 'dynesty':
+    self._printInfo('\n The reduced Chi Squared will be set to 1 by re-scaling the visibility weights.\n')
 
 # Free some memory:
   gc.collect()
@@ -3418,15 +4063,24 @@ Parameters
 # Save results in external file:
   if not save_file:
     return True 
+  
+  if self.method == 'dynesty':
+    if sresults_dict:
+      save_results(sresults_dict, self.outfile, type='static')
+    if results_dict:
+      save_results(results_dict, self.outfile, type='merged')
 
   self._printInfo('\n DONE FITTING. Now, saving to file.\n')
 
   outf = open(self.outfile,'w')
   outf.write('# MODELFITTING RESULTS FOR MS: '+','.join(self.vis))
-  outf.write('\n\n# NOTICE THAT THE REDUCED CHI SQUARE SHOWN HERE IS THE VALUE\n')
-  outf.write('# *BEFORE* THE RE-SCALING OF THE VISIBILITY WEIGHTS.\n')
-  outf.write('# HOWEVER, THE PARAMETER UNCERTAINTIES ARE *ALREADY* GIVEN\n')
-  outf.write('# FOR A REDUCED CHI SQUARE OF 1.\n')
+  if self.method == 'dynesty':
+    outf.write('\n\n# DYNESTY: POSTERIOR MEAN AND STD. THE LAST COLUMN IS ln Z = %.12e\n'%fit[2])
+  else:
+    outf.write('\n\n# NOTICE THAT THE REDUCED CHI SQUARE SHOWN HERE IS THE VALUE\n')
+    outf.write('# *BEFORE* THE RE-SCALING OF THE VISIBILITY WEIGHTS.\n')
+    outf.write('# HOWEVER, THE PARAMETER UNCERTAINTIES ARE *ALREADY* GIVEN\n')
+    outf.write('# FOR A REDUCED CHI SQUARE OF 1.\n')
   if type(Nvis) is list:
     DOG = int(np.average(Nvis))
   else:
@@ -4525,7 +5179,7 @@ from the MINUIT package."""
 #  COMPUTE RESIDUALS FOR A MODEL REALIZATION
 #
 
-  def residuals(self,p,mode=-1,dof=True,doClos=False,onlyClos=True,doDump=False):
+  def residuals(self,p,mode=-1,dof=True,doClos=False,onlyClos=True,doDump=False, verbose=True):
     """ Compute the residuals, fixed model, and/or covariance matrix and Chi square.
 
 This method has a wide and flexible usage, depending on the value of 'mode'
@@ -4774,7 +5428,7 @@ then the "writeModel" method of the parent UVMultiFit instance is called."""
 
 
     if mode in [-2,-1]:
-      if nui<0:
+      if nui<0 and verbose:     
         sys.stdout.write('\r Iteration # %i. '%(self.calls))
         sys.stdout.write('\r \t\t\t\t Achieved ChiSq:  %.8e'%(ChiSq))
         sys.stdout.flush()
@@ -4809,7 +5463,7 @@ then the "writeModel" method of the parent UVMultiFit instance is called."""
 #  COMPUTE QUI SQUARE FOR A MODEL REALIZATION (NO DERIVATIVES)
 #
 
-  def ChiSquare(self,p,bounds=None,p_ini=[]):
+  def ChiSquare(self,p,bounds=None,p_ini=[],verbose=True):
     """ Just a wrapper of the \'residuals\' function, usually called by simplex."""
 
     inside = True
@@ -4829,7 +5483,7 @@ then the "writeModel" method of the parent UVMultiFit instance is called."""
     else:
       p_comp = list(p_ini)
 
-    return self.residuals(p_comp,mode=-2,dof=False,doClos=self.doClos,onlyClos=self.onlyClos)
+    return self.residuals(p_comp,mode=-2,dof=False,doClos=self.doClos,onlyClos=self.onlyClos,verbose=verbose)
 
 
 
