@@ -1,0 +1,135 @@
+STEPS TO INSTALL THE UVMULTIFIT PACKAGE:
+
+
+0.- Install dependencies (i.e., GNU Scientific Library, so far).
+
+
+  -- For Linux (Ubuntu-like), in a terminal:
+
+sudo apt-get install libgsl-dev
+    
+  -- For Linux (RHEL-like):
+ 
+sudo dnf install gsl-devel
+
+  -- For Mac OS, in a terminal:
+
+COMMAND 1:  brew install gsl
+
+COMMAND 2:  export LIBRARY_PATH="/opt/local/lib"
+
+COMMAND 3:  export LD_LIBRARY_PATH="/opt/local/lib"
+
+
+      (and either run the setup script from that terminal or 
+       update your LIBRARY_PATHs in your configuration).
+
+
+1.- Unzip all the UVMultiFit package into a directory, e.g.:
+
+mkdir $HOME/.casa/NordicTools
+
+unzip UVMultiFit.zip -d $HOME/.casa/NordicTools 
+
+
+NOTE: If you don't plan to make Fringe Fittings and/or you
+don't (or can't) install the FFTW library, you may want to 
+edit the file named "setup.py" and change this line:
+
+BUILD_QUINN_FITTER = True
+
+to this:
+
+BUILD_QUINN_FITTER = False
+    
+
+
+2.- Compile the C++ module. Just change "-main" by your 
+    downloaded version and run these commands:
+
+cd $HOME/.casa/NordicTools/UVMultiFit-main
+
+rm *.so
+
+    After this, do the following:
+
+---------------------
+    If you are using Linux:
+
+$CASABASE/bin/python3 setup.py build_ext --inplace
+
+    Here, we assume that you have already set $CASABASE 
+    to point to your CASA installation directory.
+
+------------------
+
+    In you are using MacOS, you should do these two steps:
+
+    - First, edit the file "setup.py" and change the line 
+      where the path to GSL is given, i.e.:
+      
+         include_gsl_dir = "/opt/homebrew/include"
+
+    - Then, with this new edited setup.py, run:
+
+/Applications/CASA.app/Contents/MacOS/python3 setup.py build_ext --inplace
+
+------------------   
+    
+    After these steps, and regardless of whether you use Linux or Mac,
+    a file with a name like "_uvmultimodel*.so" should have been 
+    created in the UVMultiFit-main directory.
+
+
+3.- Go to the directory:
+
+         $HOME/.casa/ipython/profile_default/startup
+
+    and create/edit the file named "init.py". 
+
+    You can do this by running, e.g.:
+
+nano $HOME/.casa/ipython/profile_default/startup/init.py
+
+    Add the following lines to that file:
+
+import importlib as imp
+import sys
+UVMULTIFIT_PATH = "YOUR_HOME_DIRECTORY/.casa/NordicTools/UVMultiFit-main"
+sys.path.append(UVMULTIFIT_PATH)
+uvm = imp.import_module('uvmultifit', UVMULTIFIT_PATH+'/uvmultifit.py')
+
+
+    You have to replace "YOUR_HOME_DIRECTORY" by your home directory.
+    It will be /home/YOUR_NAME (under Linux) and may be /Users/YOUR_NAME
+    (under MacOS)
+
+    From now on, you can access UVMultiFit via the module nickname "uvm".
+
+
+4.-- OPTIONAL: only for method='dynesty' (Bayesian fitting by nested
+     sampling, added in 3.2), install the dynesty package into CASA's
+     own Python (tested with dynesty 3.1.0):
+
+     -- Under Linux:
+
+$CASABASE/bin/python3 -m pip install dynesty==3.1.0
+
+     (or "pip install dynesty==3.1.0" in the environment of a modular
+     CASA).
+
+     -- Under MacOS:
+
+/Applications/CASA.app/Contents/MacOS/python3 -m pip install dynesty==3.1.0
+
+
+
+5.- ENJOY!
+
+    When you open CASA, you can call the function by: "uvm.uvmultifit"
+
+Any feedback and bug report should be sent either to the ARC 
+Nordic Node (contact@nordic-alma.se) or to the source maintainer
+(i.marti-vidal@uv.es).
+
+
